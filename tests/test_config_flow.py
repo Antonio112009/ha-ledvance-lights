@@ -572,3 +572,51 @@ class TestConfigFlowSteps:
 
         # Only device_bbb should get a discovery flow (empty ID is skipped)
         assert flow.hass.async_create_task.call_count == 1
+
+
+class TestOptionsFlow:
+    """The options flow stores (or clears) the switch that feeds the lamp."""
+
+    def _flow(self, options):
+        from custom_components.ha_ledvance_lights.config_flow import LedvanceOptionsFlow
+
+        flow = LedvanceOptionsFlow()
+        flow.config_entry = MagicMock()
+        flow.config_entry.options = options
+        flow.async_show_form = MagicMock(side_effect=lambda **kwargs: {"type": "form", **kwargs})
+        flow.async_create_entry = MagicMock(
+            side_effect=lambda **kwargs: {"type": "create_entry", **kwargs}
+        )
+        return flow
+
+    def test_config_flow_offers_the_options_flow(self):
+        from custom_components.ha_ledvance_lights.config_flow import (
+            LedvanceOptionsFlow,
+            LedvanceWifiConfigFlow,
+        )
+
+        flow = LedvanceWifiConfigFlow.async_get_options_flow(MagicMock())
+        assert isinstance(flow, LedvanceOptionsFlow)
+
+    @pytest.mark.asyncio
+    async def test_shows_form_with_the_current_switch_suggested(self):
+        flow = self._flow({"power_entity": "switch.studio_lights"})
+        result = await flow.async_step_init()
+        assert result["type"] == "form"
+        assert result["step_id"] == "init"
+        (field,) = result["data_schema"].schema
+        assert field.key == "power_entity"
+        assert field.description == {"suggested_value": "switch.studio_lights"}
+
+    @pytest.mark.asyncio
+    async def test_saves_the_chosen_switch(self):
+        flow = self._flow({})
+        result = await flow.async_step_init({"power_entity": "switch.studio_lights"})
+        assert result["type"] == "create_entry"
+        assert result["data"] == {"power_entity": "switch.studio_lights"}
+
+    @pytest.mark.asyncio
+    async def test_clearing_the_field_removes_the_option(self):
+        flow = self._flow({"power_entity": "switch.studio_lights"})
+        result = await flow.async_step_init({})
+        assert result["data"] == {}

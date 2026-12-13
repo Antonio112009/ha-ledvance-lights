@@ -182,22 +182,29 @@ class TestAsyncGetConfigEntryDiagnostics:
 
     @pytest.mark.asyncio
     async def test_includes_health_info(self):
-        """Test that health info is included in diagnostics."""
-        from datetime import UTC, datetime, timedelta
+        """Health describes the live connection in plain words, JSON-serialisable."""
+        import json
+        from datetime import UTC, datetime
+
+        from custom_components.ha_ledvance_lights.tuya import TuyaConnection
+
+        connection = TuyaConnection("192.168.1.100", "test_id", "secret0123456789", "3.3")
+        connection.last_error = "timeout"
+        connection.last_error_detail = "no answer to TCP connect within 3 s"
 
         mock_coordinator = MagicMock()
         mock_coordinator.data = {"20": True}
+        mock_coordinator.connection = connection
+        mock_coordinator.power_entity_id = "switch.studio_lights"
         mock_coordinator.last_update_success = True
-        mock_coordinator.update_interval = timedelta(seconds=30)
         mock_coordinator.last_update_success_time = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC)
-        mock_coordinator.last_exception = None
 
         mock_entry = MagicMock()
         mock_entry.data = {
             "device_id": "test_id",
             "ip_address": "192.168.1.100",
-            "local_key": "secret",
-            "protocol_version": "3.4",
+            "local_key": "secret0123456789",
+            "protocol_version": "3.3",
         }
         mock_entry.runtime_data = mock_coordinator
 
@@ -207,8 +214,16 @@ class TestAsyncGetConfigEntryDiagnostics:
 
         result = await async_get_config_entry_diagnostics(MagicMock(), mock_entry)
 
-        assert result["health"]["last_update_success"] is True
-        assert result["health"]["update_interval_seconds"] == 30.0
+        health = result["health"]
+        assert health["connected"] is False
+        assert health["protocol_version_in_use"] == "3.3"
+        assert health["last_error"] == "timeout"
+        assert health["last_error_detail"] == "no answer to TCP connect within 3 s"
+        assert health["connect_count"] == 0
+        assert health["reconnect_boost_active"] is False
+        assert health["power_entity"] == "switch.studio_lights"
+        assert health["last_successful_update"] == "2025-01-01T12:00:00+00:00"
+        assert "secret0123456789" not in json.dumps(result)
 
     @pytest.mark.asyncio
     async def test_includes_device_status(self):

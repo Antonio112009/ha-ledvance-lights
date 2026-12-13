@@ -56,5 +56,19 @@
     "abort": {
       "already_configured": "This device is already configured."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Lamp options",
+        "description": "Optional settings for this lamp.",
+        "data": {
+          "power_entity": "Power switch"
+        },
+        "data_description": {
+          "power_entity": "The switch or relay that feeds this lamp. When it turns on, the lamp is retried every second for two minutes, so it shows up as soon as it has joined Wi-Fi. Leave empty if the lamp is always powered."
+        }
+      }
+    }
   }
 }

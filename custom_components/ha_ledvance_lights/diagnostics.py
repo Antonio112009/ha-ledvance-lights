@@ -130,23 +130,23 @@ async def async_get_config_entry_diagnostics(
     coordinator: LedvanceDataUpdateCoordinator = entry.runtime_data
 
     # Connection health
+    connection = coordinator.connection
     health: dict[str, Any] = {
+        "connected": connection.connected,
+        "protocol_version_in_use": connection.version,
+        "seconds_in_current_state": round(connection.seconds_in_state, 1),
+        "connect_count": connection.connect_count,
+        "keepalive": connection.keepalive,
+        "reconnect_boost_active": connection.boosting,
+        "power_entity": coordinator.power_entity_id,
         "last_update_success": coordinator.last_update_success,
-        "update_interval_seconds": (
-            coordinator.update_interval.total_seconds() if coordinator.update_interval else None
-        ),
     }
-
+    if connection.last_error:
+        health["last_error"] = connection.last_error
+        if connection.last_error_detail:
+            health["last_error_detail"] = connection.last_error_detail
     if coordinator.last_update_success_time:
         health["last_successful_update"] = coordinator.last_update_success_time.isoformat()
-    if coordinator.last_exception:
-        health["last_error"] = str(coordinator.last_exception)
-
-    # Adaptive polling state
-    health["fast_polling"] = not coordinator.device_available
-    elapsed = coordinator.fast_poll_elapsed_seconds
-    if elapsed is not None:
-        health["fast_poll_elapsed_seconds"] = elapsed
 
     # Count known vs unknown DPs
     dp_summary: dict[str, Any] = {}
