@@ -199,6 +199,45 @@ def test_run_reports_wrong_key(tmp_path, capsys):
     assert OTHER_KEY.decode() not in out
 
 
+def test_lamps_file_accepts_a_plain_list_and_tinytuya_devices_json(tmp_path, capsys):
+    entries = [
+        {"name": "A", "ip": "192.0.2.1", "id": "id-a", "key": KEY.decode(), "version": "3.4"},
+        {"name": "No address", "id": "id-b", "key": KEY.decode()},
+        {"name": "No key", "ip": "192.0.2.3", "id": "id-c", "key": ""},
+    ]
+    path = tmp_path / "lamps.json"
+    path.write_text(json.dumps(entries))
+    (lamp,) = diag.load_lamps_from_file(str(path))
+    assert (lamp.title, lamp.ip, lamp.dev_id, lamp.local_key, lamp.stored_version) == (
+        "A",
+        "192.0.2.1",
+        "id-a",
+        KEY,
+        "3.4",
+    )
+    out = capsys.readouterr().out
+    assert "skipping 'No address': no ip" in out
+    assert "skipping 'No key': no key" in out
+    assert KEY.decode() not in out
+
+    path.write_text(json.dumps({"devices": entries[:1]}))
+    assert len(diag.load_lamps_from_file(str(path))) == 1
+
+
+def test_run_from_a_lamps_file(tmp_path, capsys):
+    with FakeLamp("3.3") as lamp:
+        path = tmp_path / "lamps.json"
+        entry = {"name": "Rear", "ip": "127.0.0.1", "id": DEV_ID, "key": KEY.decode()}
+        path.write_text(json.dumps([entry]))
+        options = ["--timeout", "1", "--repeat", "1", "--listen", "0.3"]
+        assert diag.main(["--lamps", str(path), "--port", str(lamp.port), *options]) == 0
+        assert not lamp.controls
+    out = capsys.readouterr().out
+    assert "=== Rear |" in out
+    assert "VERDICT: OK on protocol v3.3" in out
+    assert KEY.decode() not in out
+
+
 # ── Reference implementation ────────────────────────────────────────────────
 
 

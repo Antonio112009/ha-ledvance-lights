@@ -136,6 +136,7 @@ async def async_get_config_entry_diagnostics(
         "protocol_version_in_use": connection.version,
         "seconds_in_current_state": round(connection.seconds_in_state, 1),
         "connect_count": connection.connect_count,
+        "keepalive": connection.keepalive,
         "reconnect_boost_active": connection.boosting,
         "power_entity": coordinator.power_entity_id,
         "last_update_success": coordinator.last_update_success,

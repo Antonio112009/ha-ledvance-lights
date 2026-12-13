@@ -95,6 +95,16 @@ never prints keys and is strictly read-only (it cannot send a control command).
 python3 scripts/tuya_diag.py --help
 ```
 
+`scripts/lamp_monitor.py` goes one step further: it runs the integration's own connection code
+against real lamps without installing anything, holds the connections and reports whether each
+lamp keeps one connection open, answers heartbeats and pushes status. It is read-only as well.
+Both scripts can take the lamps from a local file (copy `lamps.example.json` to `lamps.json`,
+which is git-ignored because it holds local keys):
+
+```bash
+python3 scripts/lamp_monitor.py --lamps lamps.json --duration 300
+```
+
 ## Development
 
 ```bash

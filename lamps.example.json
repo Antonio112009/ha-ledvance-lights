@@ -1,0 +1,16 @@
+[
+  {
+    "name": "Front left",
+    "ip": "192.0.2.10",
+    "id": "your-tuya-device-id",
+    "key": "16-char-localkey",
+    "version": "3.3"
+  },
+  {
+    "name": "Front right",
+    "ip": "192.0.2.11",
+    "id": "your-tuya-device-id",
+    "key": "16-char-localkey",
+    "version": "3.3"
+  }
+]
