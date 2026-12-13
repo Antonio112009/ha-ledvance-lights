@@ -68,6 +68,7 @@ class FakeLamp:
         self.closed = 0  # sockets that have ended, from either side
         self.port = 0
         self._server: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
         self._live: tuple[object, bytes] | None = None  # (connection, current key)
         self._lock = threading.Lock()
 
@@ -89,13 +90,27 @@ class FakeLamp:
         self.port = server.getsockname()[1]
         self._server = server
         self.mute = False
-        threading.Thread(target=self._accept_loop, args=(server,), daemon=True).start()
+        self._accept_thread = threading.Thread(
+            target=self._accept_loop, args=(server,), daemon=True
+        )
+        self._accept_thread.start()
 
     def power_off(self) -> None:
-        """Stop listening and cut the live connection."""
+        """Stop listening and cut the live connection.
+
+        When this returns the port is really closed: on Linux, closing a
+        listening socket does not interrupt an ``accept()`` blocked in another
+        thread, and the kernel would keep accepting connections for it.  So
+        the socket is shut down first and the accept thread is waited for.
+        """
         server, self._server = self._server, None
+        thread, self._accept_thread = self._accept_thread, None
         if server is not None:
+            with contextlib.suppress(OSError):
+                server.shutdown(socket.SHUT_RDWR)  # wakes accept() on Linux
             server.close()
+        if thread is not None:
+            thread.join(2.0)
         self.kick()
 
     def kick(self) -> None:
@@ -127,11 +142,15 @@ class FakeLamp:
     # ── Wire ────────────────────────────────────────────────────────────────
 
     def _accept_loop(self, server: socket.socket) -> None:
-        while True:
+        server.settimeout(0.05)  # so the loop notices power_off on any platform
+        while self._server is server:
             try:
                 sock, _ = server.accept()
+            except TimeoutError:
+                continue
             except OSError:
                 return
+            sock.setblocking(True)
             self.connections += 1
             threading.Thread(target=self._handle, args=(sock,), daemon=True).start()
 
