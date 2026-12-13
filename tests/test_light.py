@@ -46,6 +46,25 @@ def _make_light(coordinator_data):
     return light
 
 
+class TestAvailable:
+    """The entity is available exactly while the lamp connection is up."""
+
+    def test_available_when_connected_with_state(self, sample_dps):
+        light = _make_light(sample_dps)
+        light.coordinator.connected = True
+        assert light.available is True
+
+    def test_unavailable_when_connection_is_down(self, sample_dps):
+        light = _make_light(sample_dps)
+        light.coordinator.connected = False
+        assert light.available is False
+
+    def test_unavailable_before_the_first_status(self):
+        light = _make_light(None)
+        light.coordinator.connected = True
+        assert light.available is False
+
+
 class TestIsOn:
     """Tests for the is_on property."""
 

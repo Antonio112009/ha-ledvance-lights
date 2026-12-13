@@ -7,12 +7,21 @@ from dataclasses import dataclass
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.config_entries import SOURCE_DISCOVERY, ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    SOURCE_DISCOVERY,
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
+from homeassistant.core import callback
+from homeassistant.helpers import selector
 
 from .const import (
     CONF_DEVICE_ID,
     CONF_IP_ADDRESS,
     CONF_LOCAL_KEY,
+    CONF_POWER_ENTITY,
     CONF_PROTOCOL_VERSION,
     DOMAIN,
     ERR_CONNECT,
@@ -121,6 +130,12 @@ class LedvanceWifiConfigFlow(ConfigFlow, domain=DOMAIN):
         """Initialize the config flow."""
         self._discovered_devices: list[dict] = []
         self._selected_device: dict | None = None
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> LedvanceOptionsFlow:
+        """Return the options flow for an existing lamp."""
+        return LedvanceOptionsFlow()
 
     def _get_configured_device_ids(self) -> set[str]:
         """Return device IDs and IPs that are already configured."""
@@ -393,3 +408,36 @@ class LedvanceWifiConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=STEP_MANUAL_SCHEMA,
             errors=errors,
         )
+
+
+class LedvanceOptionsFlow(OptionsFlow):
+    """Options for one lamp: the switch that feeds it."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Pick (or clear) the power switch.
+
+        When that switch turns on, the integration retries the lamp every
+        second for two minutes, so the lamp is picked up as soon as it has
+        joined Wi-Fi instead of on the next slow retry.
+        """
+        if user_input is not None:
+            options = dict(self.config_entry.options)
+            power_entity = user_input.get(CONF_POWER_ENTITY)
+            if power_entity:
+                options[CONF_POWER_ENTITY] = power_entity
+            else:
+                options.pop(CONF_POWER_ENTITY, None)
+            return self.async_create_entry(title="", data=options)
+
+        current = self.config_entry.options.get(CONF_POWER_ENTITY)
+        schema = vol.Schema(
+            {
+                vol.Optional(
+                    CONF_POWER_ENTITY,
+                    description={"suggested_value": current},
+                ): selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain=["switch", "input_boolean"])
+                ),
+            }
+        )
+        return self.async_show_form(step_id="init", data_schema=schema)
