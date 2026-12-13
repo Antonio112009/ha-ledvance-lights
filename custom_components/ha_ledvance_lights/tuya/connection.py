@@ -57,7 +57,9 @@ class Timing:
     retry_max: float = 30.0
     stable_after: float = 30.0  # a connection this old resets the backoff
     boost_interval: float = 1.0  # attempt cadence while boosting
-    boost_connect_timeout: float = 1.0
+    # Longer than one TCP SYN retransmit (1 s): on real lamps the first SYN is
+    # sometimes lost, and such a connect completes after about 1.1-1.2 s.
+    boost_connect_timeout: float = 1.5
     # Protocol-level failures in a row before giving up on a version that has worked before.
     proven_version_tries: int = 10
 
@@ -160,6 +162,17 @@ class TuyaConnection:
     def seconds_in_state(self) -> float:
         """Return how long the connection has been in its current state."""
         return time.monotonic() - self._state_since
+
+    @property
+    def keepalive(self) -> str:
+        """Say how the link is kept alive: ``heartbeat``, ``status query`` or ``unknown``.
+
+        ``unknown`` until the lamp has answered a heartbeat or has been found
+        to ignore them.
+        """
+        if self._keepalive_with_status:
+            return "status query"
+        return "heartbeat" if self._heartbeat_answered else "unknown"
 
     def boost(self, duration: float, *, power_on: bool = False) -> None:
         """Retry every ``Timing.boost_interval`` seconds for ``duration`` seconds.

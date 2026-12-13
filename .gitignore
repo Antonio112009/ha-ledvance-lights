@@ -26,3 +26,8 @@ build/
 
 # Scratch files
 ledvance.py
+
+# Local lamp addresses and keys for scripts/ (secrets - never commit)
+lamps.json
+lamps.*.json
+!lamps.example.json

@@ -21,7 +21,10 @@ Usage:
     # One lamp, by title or IP substring
     python3 tuya_diag.py --only 192.168.1.50
 
-    # Without Home Assistant storage (key is asked for, or read from $TUYA_LOCAL_KEY)
+    # From a laptop: lamps listed in a local file (copy lamps.example.json, keep it private)
+    python3 tuya_diag.py --lamps lamps.json
+
+    # One lamp by hand (key is asked for, or read from $TUYA_LOCAL_KEY)
     python3 tuya_diag.py --ip 192.168.1.50 --id <device id>
 
     # Socket check only, no key needed
@@ -919,15 +922,73 @@ def load_lamps_from_storage(path: str | None) -> tuple[list[Lamp], str]:
     )
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+def load_lamps_from_file(path: str) -> list[Lamp]:
+    """Read lamps from a local JSON file (see ``lamps.example.json``).
+
+    The file is a list of objects with ``name``, ``ip``, ``id``, ``key`` and
+    optionally ``version`` - the same field names tinytuya's ``devices.json``
+    uses, so that file works as it is.  Entries without an address or a key
+    are skipped.  The file holds secrets: keep it out of version control.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            entries = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot read {path}: {exc}") from exc
+    if isinstance(entries, dict):
+        entries = entries.get("devices") or entries.get("lamps") or []
+    lamps = []
+    for index, entry in enumerate(entries if isinstance(entries, list) else [], 1):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or f"lamp {index}")
+        ip, key = str(entry.get("ip") or ""), str(entry.get("key") or "")
+        if not ip or not key:
+            print(f"  skipping {name!r}: no {'ip' if not ip else 'key'} in {path}")
+            continue
+        version = str(entry.get("version") or entry.get("ver") or "")
+        lamps.append(Lamp(name, ip, str(entry.get("id") or ""), key.encode("latin1"), version))
+    return lamps
+
+
+def select_lamps(args: argparse.Namespace) -> list[Lamp]:
+    """Work out which lamps to test from the command line.  Prints where they came from."""
+    if args.ip:
+        key = b""
+        if not args.connect_only:
+            secret = os.environ.get("TUYA_LOCAL_KEY") or getpass.getpass("Local key (hidden): ")
+            key = secret.strip().encode("latin1")
+            if not args.dev_id:
+                raise SystemExit("--id is required unless --connect-only is given")
+        return [Lamp("manual", args.ip, args.dev_id, key, args.version)]
+
+    if args.lamps:
+        lamps, source = load_lamps_from_file(args.lamps), args.lamps
+    else:
+        lamps, source = load_lamps_from_storage(args.storage)
+    print(f"Lamps: {source} ({len(lamps)} lamp(s))")
+    if args.only:
+        lamps = [lamp for lamp in lamps if args.only in lamp.title or args.only in lamp.ip]
+    if not lamps:
+        raise SystemExit("No matching lamps found.")
+    return lamps
+
+
+def add_lamp_arguments(parser: argparse.ArgumentParser) -> None:
+    """Options that say which lamps to talk to (shared with lamp_monitor.py)."""
     parser.add_argument("--storage", help="path to Home Assistant core.config_entries")
+    parser.add_argument("--lamps", help="local JSON file with lamps (see lamps.example.json)")
     parser.add_argument("--only", help="only lamps whose title or IP contains this text")
     parser.add_argument("--ip", help="test this address instead of reading HA storage")
     parser.add_argument("--id", dest="dev_id", default="", help="Tuya device id (with --ip)")
     parser.add_argument("--version", default="", help="version to try first (with --ip)")
-    parser.add_argument("--connect-only", action="store_true", help="only test the TCP socket")
     parser.add_argument("--port", type=int, default=TUYA_PORT, help=argparse.SUPPRESS)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    add_lamp_arguments(parser)
+    parser.add_argument("--connect-only", action="store_true", help="only test the TCP socket")
     parser.add_argument("--timeout", type=float, default=5.0, help="socket timeout, seconds")
     parser.add_argument("--repeat", type=int, default=3, help="TCP connect attempts")
     parser.add_argument(
@@ -948,21 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
     host = socket.gethostname()
     print(f"Tuya LAN diagnostic | host {host} | python {platform.python_version()}")
 
-    if args.ip:
-        key = b""
-        if not args.connect_only:
-            secret = os.environ.get("TUYA_LOCAL_KEY") or getpass.getpass("Local key (hidden): ")
-            key = secret.strip().encode("latin1")
-            if not args.dev_id:
-                raise SystemExit("--id is required unless --connect-only is given")
-        lamps = [Lamp("manual", args.ip, args.dev_id, key, args.version)]
-    else:
-        lamps, source = load_lamps_from_storage(args.storage)
-        print(f"Config entries: {source} ({len(lamps)} lamp(s) of {DOMAIN})")
-        if args.only:
-            lamps = [lamp for lamp in lamps if args.only in lamp.title or args.only in lamp.ip]
-        if not lamps:
-            raise SystemExit("No matching lamps found.")
+    lamps = select_lamps(args)
 
     healthy = [diagnose(lamp, args) for lamp in lamps]
     print(f"\nSummary: {sum(healthy)} of {len(lamps)} lamp(s) healthy")
