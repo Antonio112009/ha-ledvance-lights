@@ -3,6 +3,7 @@ tinytuya-repo/
 
 # Virtual environment
 .venv/
+.venv-ha/
 
 # Python
 __pycache__/

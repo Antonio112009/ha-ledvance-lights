@@ -113,6 +113,13 @@ def _setup_ha_stubs():
         async def async_request_refresh(self):
             pass
 
+        def async_set_updated_data(self, data):
+            self.data = data
+            self.last_update_success = True
+
+        def async_update_listeners(self):
+            pass
+
         def __class_getitem__(cls, item):
             return cls
 
@@ -148,21 +155,61 @@ def _setup_ha_stubs():
     class HomeAssistant:
         pass
 
+    class HomeAssistantError(Exception):
+        pass
+
+    class OptionsFlow:
+        config_entry = None
+
+    def callback(func):
+        return func
+
+    def async_track_state_change_event(hass, entity_ids, action):
+        """Record the subscription on ``hass`` and return an unsubscribe function."""
+        subscriptions = getattr(hass, "state_subscriptions", None)
+        if subscriptions is None:
+            subscriptions = hass.state_subscriptions = []
+        subscription = (list(entity_ids), action)
+        subscriptions.append(subscription)
+        return lambda: subscriptions.remove(subscription)
+
+    class EntitySelectorConfig(dict):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+
+    class EntitySelector:
+        def __init__(self, config=None):
+            self.config = config
+
     # Register all the stub modules
     _create_mock_module("homeassistant")
-    _create_mock_module("homeassistant.core", {"HomeAssistant": HomeAssistant})
-    _create_mock_module("homeassistant.const", {"Platform": Platform})
+    _create_mock_module(
+        "homeassistant.core",
+        {"HomeAssistant": HomeAssistant, "Event": dict, "callback": callback},
+    )
+    _create_mock_module(
+        "homeassistant.const",
+        {"Platform": Platform, "STATE_ON": "on", "STATE_OFF": "off"},
+    )
+    _create_mock_module("homeassistant.exceptions", {"HomeAssistantError": HomeAssistantError})
     _create_mock_module(
         "homeassistant.config_entries",
         {
             "ConfigEntry": ConfigEntry,
             "ConfigFlow": ConfigFlow,
             "ConfigFlowResult": dict,
+            "OptionsFlow": OptionsFlow,
             "SOURCE_DISCOVERY": "discovery",
         },
     )
+    selector_module = _create_mock_module(
+        "homeassistant.helpers.selector",
+        {"EntitySelector": EntitySelector, "EntitySelectorConfig": EntitySelectorConfig},
+    )
+    _create_mock_module("homeassistant.helpers", {"selector": selector_module})
     _create_mock_module(
-        "homeassistant.helpers",
+        "homeassistant.helpers.event",
+        {"async_track_state_change_event": async_track_state_change_event},
     )
     _create_mock_module(
         "homeassistant.helpers.update_coordinator",
@@ -212,9 +259,10 @@ def _setup_ha_stubs():
                 self.default = default
 
         class _Optional:
-            def __init__(self, key, default=None):
+            def __init__(self, key, default=None, description=None):
                 self.key = key
                 self.default = default
+                self.description = description
 
         class _In:
             def __init__(self, options):

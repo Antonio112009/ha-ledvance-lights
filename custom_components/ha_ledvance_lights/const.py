@@ -20,10 +20,11 @@ ERR_OFFLINE = "905"
 ERR_PAYLOAD = "904"
 ERR_KEY_OR_VER = "914"
 
-# Polling interval (seconds)
-DEFAULT_POLLING_INTERVAL = 30
-FAST_POLLING_INTERVAL = 5  # used when device is unavailable for quicker recovery
-MAX_FAST_POLL_DURATION = 300  # seconds (5 min) cap on fast polling
+# Options
+CONF_POWER_ENTITY = "power_entity"  # switch that feeds the lamp, optional
+
+# When the power entity turns on, retry the connection every second for this long.
+POWER_ON_BOOST_SECONDS = 120
 
 # Tuya DP mappings for Ledvance Lights (Type B)
 DP_POWER = 20

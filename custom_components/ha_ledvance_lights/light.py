@@ -79,6 +79,15 @@ class LedvanceLight(CoordinatorEntity[LedvanceDataUpdateCoordinator], LightEntit
         )
 
     @property
+    def available(self) -> bool:
+        """Return True only while the lamp connection is actually up.
+
+        State is pushed over a persistent connection, so "connected" is the
+        truth about reachability - there is no poll result to wait for.
+        """
+        return self.coordinator.connected and self.coordinator.data is not None
+
+    @property
     def is_on(self) -> bool | None:
         """Return whether the light is on."""
         if self.coordinator.data is None:

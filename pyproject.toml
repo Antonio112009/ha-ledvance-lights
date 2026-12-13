@@ -17,6 +17,7 @@ dev = [
     "pytest-cov>=5.0",
     "ruff>=0.4",
     "aiohttp>=3.9",
+    "tinytuya>=1.17",  # reference client the fake lamp is checked against
 ]
 
 [tool.ruff]
@@ -54,6 +55,8 @@ ignore = [
 "custom_components/**/*.py" = ["TC001", "TC002"]
 # Web server uses print intentionally
 "web/**/*.py" = ["T201"]
+# Command-line diagnostics print their report
+"scripts/**/*.py" = ["T201"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["custom_components.ha_ledvance_lights"]
