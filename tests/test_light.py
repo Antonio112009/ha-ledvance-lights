@@ -406,3 +406,14 @@ class TestAsyncTurnOff:
         await light.async_turn_off()
 
         light.coordinator.async_turn_off.assert_awaited_once()
+
+
+@pytest.mark.parametrize("explicit", [None, 95])
+async def test_rgb_to_white_uses_active_level_and_never_sends_hsv(sample_dps_colour, explicit):
+    light = _make_light(sample_dps_colour)
+    kwargs = {} if explicit is None else {"brightness": explicit}
+    await light.async_turn_on(color_temp_kelvin=4600, **kwargs)
+    values = light.coordinator.async_turn_on_with_attrs.await_args.kwargs
+    assert values["hsv_hex"] is None
+    assert values["color_temp"] == kelvin_to_tuya_ct(4600)
+    assert values["brightness"] == (1000 if explicit is None else ha_brightness_to_tuya(explicit))
