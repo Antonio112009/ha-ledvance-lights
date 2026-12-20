@@ -196,3 +196,35 @@ async def test_detected_version_is_cached_without_a_reload_loop(hass: HomeAssist
         assert lamp.connections == connections  # no reload, no reconnect
         assert entry.state is ConfigEntryState.LOADED
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_rapid_mode_switches_keep_the_active_level(hass: HomeAssistant):
+    """Check the final command at the lamp, beyond the optimistic HA state."""
+    with FakeLamp("3.3") as lamp, patched(lamp):
+        lamp.dps.update({"21": "colour", "22": 770, "24": "00b403e800f6"})
+        entry = make_entry(hass)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        try:
+            assert await until(lambda: state(hass) == "on")
+
+            async def change(**values):
+                await hass.services.async_call(
+                    "light", "turn_on", {"entity_id": ENTITY, **values}, blocking=True
+                )
+
+            for _ in range(4):
+                await change(color_temp_kelvin=4600)
+                await change(brightness=61)
+                await change(hs_color=(180, 100))
+            assert await until(lambda: bool(lamp.controls))
+            assert lamp.controls == [{"20": True, "21": "colour", "24": "00b403e800f6"}]
+            assert hass.states.get(ENTITY).attributes["brightness"] == 60
+            await change(hs_color=(120, 100))
+            await change(color_temp_kelvin=4600, brightness=61)
+            assert await until(lambda: len(lamp.controls) == 2)
+            assert lamp.controls[-1] == {"20": True, "21": "white", "22": 246, "23": 500}
+            assert hass.states.get(ENTITY).attributes["brightness"] == 60
+        finally:
+            await hass.config_entries.async_unload(entry.entry_id)
+            await hass.async_block_till_done()
