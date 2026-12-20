@@ -125,16 +125,7 @@ class LedvanceDataUpdateCoordinator(TimestampDataUpdateCoordinator[dict[str, Any
             self._unsub_power()
             self._unsub_power = None
 
-        # Bump generation so any in-flight task bails out even if we lose the
-        # cancel race.
-        self._debounce_generation += 1
-        task = self._debounce_task
-        self._debounce_task = None
-        self._pending_dps.clear()
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+        await self._cancel_pending_command()
 
         run_task, self._run_task = self._run_task, None
         if run_task is not None:
@@ -218,6 +209,19 @@ class LedvanceDataUpdateCoordinator(TimestampDataUpdateCoordinator[dict[str, Any
 
     # ── Optimistic state and debounced sending ──────────────────────────────
 
+    async def _cancel_pending_command(self) -> None:
+        """Discard unsent adjustments before power-off or unload."""
+        # Bump generation so any in-flight task bails out even if we lose the
+        # cancel race.
+        self._debounce_generation += 1
+        task = self._debounce_task
+        self._debounce_task = None
+        self._pending_dps.clear()
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
     def _apply_optimistic_update(self, dps: dict[str, Any]) -> None:
         """Apply DPs to local data immediately so the UI reflects changes instantly.
 
@@ -293,8 +297,21 @@ class LedvanceDataUpdateCoordinator(TimestampDataUpdateCoordinator[dict[str, Any
         The actual device command is delayed until no new changes arrive for
         ``_DEBOUNCE_SECONDS``.
         """
-        # Merge into pending — later values overwrite earlier ones.
-        self._pending_dps.update(dps)
+        # The white and colour registers are mutually exclusive on the wire.
+        # Sending stale DP22 alongside DP24 can force a lamp back to white.
+        pending = self._pending_dps
+        if str(DP_SCENE_NUM) in dps or str(DP_SCENE_NUM) in pending:
+            pending.clear()
+        if dps.get(str(DP_MODE)) == "colour":
+            pending.pop(str(DP_BRIGHTNESS), None)
+            pending.pop(str(DP_COLOR_TEMP), None)
+        elif dps.get(str(DP_MODE)) == "white":
+            pending.pop(str(DP_COLOR_HSV), None)
+        elif str(DP_BRIGHTNESS) in dps and str(DP_COLOR_HSV) in pending:
+            # A level-only update following RGB changes V, retaining H and S.
+            level = dps.pop(str(DP_BRIGHTNESS))
+            dps[str(DP_COLOR_HSV)] = pending[str(DP_COLOR_HSV)][:8] + f"{level:04x}"
+        pending.update(dps)
 
         # Optimistic: update local state now.
         self._apply_optimistic_update(dps)
@@ -329,6 +346,7 @@ class LedvanceDataUpdateCoordinator(TimestampDataUpdateCoordinator[dict[str, Any
 
     async def async_turn_off(self) -> None:
         """Turn the light off (immediate — not debounced)."""
+        await self._cancel_pending_command()
         await self._async_set_power(False)
 
     async def async_turn_on_with_attrs(

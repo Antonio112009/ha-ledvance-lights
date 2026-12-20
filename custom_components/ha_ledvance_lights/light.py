@@ -227,13 +227,22 @@ class LedvanceLight(CoordinatorEntity[LedvanceDataUpdateCoordinator], LightEntit
 
         if ATTR_COLOR_TEMP_KELVIN in kwargs:
             color_temp_tuya = kelvin_to_tuya_ct(kwargs[ATTR_COLOR_TEMP_KELVIN])
+            # White brightness can still hold an older value. Carry the active
+            # HSV level into white even if the next mode change arrives before
+            # a separate brightness command.
+            if brightness_tuya is None and self.color_mode == ColorMode.HS:
+                brightness_tuya = self._current_brightness_tuya()
 
         if ATTR_HS_COLOR in kwargs:
             h, s = kwargs[ATTR_HS_COLOR]
             # Use provided brightness or current brightness for V component
             v = brightness_tuya if brightness_tuya is not None else self._current_brightness_tuya()
             hsv_hex = hs_to_tuya_hex(h, s, v)
-        elif brightness_tuya is not None and self.color_mode == ColorMode.HS:
+        elif (
+            color_temp_tuya is None
+            and brightness_tuya is not None
+            and self.color_mode == ColorMode.HS
+        ):
             # Brightness-only change while in colour mode: update the HSV hex
             # with the new V value so the device stays in colour mode instead
             # of switching to white mode via DP_BRIGHTNESS.

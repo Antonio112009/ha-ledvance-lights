@@ -247,10 +247,45 @@ class TestDebounceCoalescing:
         coordinator.connection.async_set_dps.assert_awaited_once()
         dps = coordinator.connection.async_set_dps.await_args[0][0]
         assert dps[str(DP_MODE)] == "colour"
-        assert dps[str(DP_COLOR_HSV)] == "007803e803e8"
-        # Brightness merges via _pending_dps.update, so DP22 will be present
-        # in the merged dict (from the second call which was brightness-only).
-        assert dps[str(DP_BRIGHTNESS)] == 600
+        assert dps[str(DP_COLOR_HSV)] == "007803e80258"
+        assert str(DP_BRIGHTNESS) not in dps
+
+    async def test_rapid_rgb_white_round_trips(self, mock_entry_data):
+        """Reproduce the card's split white/level commands with stale white brightness."""
+        from custom_components.ha_ledvance_lights.light import LedvanceLight
+
+        coordinator = _make_coordinator(mock_entry_data)
+        coordinator.data.update({"21": "colour", "22": 770, "24": "00b403e800f4"})
+        light = object.__new__(LedvanceLight)
+        light.coordinator = coordinator
+        level = light.brightness
+        for _ in range(4):
+            await light.async_turn_on(color_temp_kelvin=4600)
+            await light.async_turn_on(brightness=61)
+            await light.async_turn_on(hs_color=(180, 100))
+        await _flush_debounce(coordinator)
+        coordinator.connection.async_set_dps.assert_awaited_once_with(
+            {"20": True, "21": "colour", "24": "00b403e800f6"}
+        )
+        assert light.brightness == level
+
+    async def test_last_white_clears_colour_and_scene(self, mock_entry_data):
+        coordinator = _make_coordinator(mock_entry_data)
+        await coordinator.async_turn_on_with_attrs(scene_num=3)
+        await coordinator.async_turn_on_with_attrs(hsv_hex="007803e803e8")
+        await coordinator.async_turn_on_with_attrs(color_temp=455, brightness=310)
+        await _flush_debounce(coordinator)
+        coordinator.connection.async_set_dps.assert_awaited_once_with(
+            {"20": True, "21": "white", "22": 310, "23": 455}
+        )
+
+    async def test_power_off_cancels_unsent_turn_on(self, mock_entry_data):
+        coordinator = _make_coordinator(mock_entry_data)
+        await coordinator.async_turn_on_with_attrs(hsv_hex="007803e803e8")
+        await coordinator.async_turn_off()
+        await _flush_debounce(coordinator)
+        coordinator.connection.async_set_dps.assert_awaited_once_with({"20": False})
+        assert not coordinator._pending_dps
 
     @pytest.mark.asyncio
     async def test_optimistic_updates_applied_for_each_call(self, mock_entry_data):
