@@ -2,7 +2,7 @@
 
 from homeassistant.const import Platform
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 DOMAIN = "ha_ledvance_lights"
 
