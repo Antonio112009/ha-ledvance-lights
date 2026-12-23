@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from datetime import UTC, datetime
+from itertools import pairwise
 
 import pytest
 
+from custom_components.ha_ledvance_lights.tuya import connection
 from custom_components.ha_ledvance_lights.tuya.connection import (
+    Outage,
     Timing,
     TuyaCommandError,
     TuyaConnection,
+    retry_delay,
 )
 from custom_components.ha_ledvance_lights.tuya.protocol import SUPPORTED_VERSIONS, TuyaCodec
 from tests.fake_lamp import DEV_ID, DPS, KEY, OTHER_KEY, FakeLamp, diag
@@ -26,7 +32,7 @@ FAST = Timing(
     command_wait=0.8,
     retry_first=0.05,
     retry_fast=0.1,
-    fast_attempts=2,
+    fast_window=0.3,
     retry_growth=2.0,
     retry_max=0.4,
     stable_after=30.0,
@@ -279,16 +285,51 @@ async def test_lamp_that_answers_heartbeats_is_not_flooded_with_queries():
 
 async def test_backoff_starts_over_when_a_boost_window_ends_without_success():
     """Dozens of rapid boost attempts must not push the next retry to the 30 s cap."""
-    slow = Timing(**{**FAST.__dict__, "retry_fast": 0.2, "retry_max": 30.0, "retry_growth": 50.0})
+    # The fast window is shorter than the boost, so without a restart of the
+    # window the first pause after the boost would already be the 30 s cap.
+    slow = Timing(
+        **{
+            **FAST.__dict__,
+            "retry_fast": 0.2,
+            "fast_window": 1.0,
+            "retry_max": 30.0,
+            "retry_growth": 500.0,
+        }
+    )
     with FakeLamp("3.3") as lamp:
         lamp.power_off()
         async with Client(lamp, "3.3", timing=slow) as client:
-            client.conn.boost(0.4)
-            await asyncio.sleep(0.6)  # the boost window passes, many failures counted
+            client.conn.boost(1.2)
+            await asyncio.sleep(1.3)  # the boost window passes, the outage is old by now
             assert not client.conn.boosting
             lamp.power_on()
             # Picked up on a quick retry, not after a capped 30 s pause.
             assert await client.until(lambda: client.conn.connected, timeout=2)
+
+
+async def test_lamp_that_drops_every_new_connection_is_still_backed_off():
+    """Accept-then-close must not be retried at the fast cadence for ever."""
+    timing = Timing(**{**FAST.__dict__, "fast_window": 0.3, "retry_max": 30.0})
+    with FakeLamp("3.3") as lamp:
+        async with Client(lamp, "3.3", timing=timing) as client:
+            assert await client.connected()
+            stop = asyncio.Event()
+
+            async def kicker() -> None:
+                while not stop.is_set():
+                    lamp.kick()
+                    await asyncio.sleep(0.02)
+
+            task = asyncio.create_task(kicker())
+            try:
+                await asyncio.sleep(0.6)  # past the fast window: the cadence has slowed
+                before = lamp.connections
+                await asyncio.sleep(0.6)
+                # At the fast cadence (0.1 s) this would be about six more connects.
+                assert lamp.connections - before <= 2
+            finally:
+                stop.set()
+                await task
 
 
 async def test_a_bug_in_a_listener_does_not_disturb_the_connection(caplog):
@@ -432,24 +473,187 @@ async def test_refused_connections_do_not_rotate_the_version():
 # ── Retry schedule ──────────────────────────────────────────────────────────
 
 
-def test_retry_delays_start_fast_and_never_exceed_thirty_seconds():
-    conn = TuyaConnection("192.0.2.1", DEV_ID, KEY.decode(), "3.3")
-    now = time.monotonic()
-    delays = [conn._retry_delay(failures, now) for failures in range(40)]
-    assert delays[0] == 1.0  # an established connection just dropped
-    assert delays[1:6] == [3.0] * 5  # quick attempts
-    assert delays == sorted(delays)
-    assert max(delays) == 30.0
-    assert delays[-1] == 30.0  # stays at the cap for good, no slower fallback
+def _schedule(timing: Timing, attempt_takes: float, until: float) -> list[float]:
+    """Return the start times of the attempts of one outage, lost at t=0."""
+    starts = []
+    now = retry_delay(timing, outage_age=0.0, attempt_elapsed=0.0, just_lost=True)
+    while now <= until:
+        starts.append(now)
+        ended = now + attempt_takes
+        now = ended + retry_delay(timing, outage_age=ended, attempt_elapsed=attempt_takes)
+    return starts
+
+
+def _gaps(starts: list[float]) -> list[float]:
+    return [round(b - a, 6) for a, b in pairwise(starts)]
+
+
+@pytest.mark.parametrize("attempt_takes", [0.0, 1.2, 3.0])  # refused, slow SYN, timed out
+def test_first_minutes_of_an_outage_are_retried_every_three_seconds(attempt_takes):
+    timing = Timing()
+    starts = _schedule(timing, attempt_takes, until=timing.fast_window)
+    assert starts[0] == 1.0  # an established connection just dropped
+    # Attempt *starts* are 3 s apart however long each attempt takes to fail.
+    assert max(_gaps(starts)) <= 3.0 + 0.1
+    assert len(starts) >= 55
+
+
+@pytest.mark.parametrize("attempt_takes", [0.0, 3.0])
+def test_a_long_outage_backs_off_to_thirty_seconds_and_stays_there(attempt_takes):
+    timing = Timing()
+    starts = _schedule(timing, attempt_takes, until=4 * 3600)
+    gaps = _gaps([s for s in starts if s >= timing.fast_window])
+    assert gaps == sorted(gaps)  # only ever slows down
+    assert 3.0 < gaps[0] < 10.0  # and does so gradually
+    assert max(gaps) == pytest.approx(30.0)  # never slower than every 30 s
+    assert gaps[-1] == pytest.approx(30.0)  # no slower fallback hours later
+    assert sum(1 for gap in gaps if gap < 29.9) <= 8  # reaches the cap within a few attempts
+
+
+def test_retry_delay_survives_weeks_without_power():
+    """1.5.1 computed ``1.6 ** failures`` and overflowed at the 1516th failure (~14 h)."""
+    timing = Timing()
+    for days in (1, 30, 3650):
+        delay = retry_delay(timing, outage_age=days * 86400.0, attempt_elapsed=0.0)
+        assert delay == timing.retry_max
+
+
+async def test_lamp_is_picked_up_after_thousands_of_failed_attempts(monkeypatch):
+    """A lamp whose relay was off overnight must come back on its own."""
+    monkeypatch.setattr(connection, "MIN_RETRY_PAUSE", 0.0)
+    timing = Timing(
+        **{
+            **FAST.__dict__,
+            "retry_first": 0.0001,
+            "retry_fast": 0.0001,
+            "retry_max": 0.0001,
+            "fast_window": 0.01,
+        }
+    )
+    with FakeLamp("3.3") as lamp:
+        lamp.power_off()
+        async with Client(lamp, "3.3", timing=timing) as client:
+            assert await client.until(lambda: client.conn.failed_attempts > 2000, timeout=30)
+            lamp.power_on()
+            assert await client.connected()
+
+
+async def test_a_bug_in_the_retry_loop_does_not_end_it(monkeypatch, caplog):
+    """Whatever goes wrong between two attempts, the lamp must still be retried."""
+    real, calls = connection.retry_delay, []
+
+    def fails_once(*args, **kwargs) -> float:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OverflowError(34, "Result too large")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(connection, "retry_delay", fails_once)
+    with FakeLamp("3.3") as lamp:
+        lamp.power_off()
+        async with Client(lamp, "3.3") as client:
+            assert await client.until(lambda: calls)
+            assert await client.until(lambda: client.conn.last_error == "internal error")
+            lamp.power_on()
+            assert await client.connected()
+            assert not client.task.done()
+    assert "Connection loop of test lamp" in caplog.text
+    assert "OverflowError" in caplog.text
+
+
+def test_lamp_that_returns_two_minutes_after_a_power_cycle_is_picked_up_within_seconds():
+    """The case seen on real lamps: back on Wi-Fi 110-140 s after the relay switched."""
+    timing = Timing()
+    starts = _schedule(timing, attempt_takes=timing.connect_timeout, until=200)
+    for lamp_back_at in (8, 60, 112, 141, 170):
+        first_success = next(s for s in starts if s >= lamp_back_at)
+        assert first_success - lamp_back_at <= 3.0
 
 
 def test_retry_delay_while_boosting_is_one_second_between_attempt_starts():
-    conn = TuyaConnection("192.0.2.1", DEV_ID, KEY.decode(), "3.3")
-    conn.boost(120)
-    now = time.monotonic()
-    assert conn._retry_delay(25, now) == pytest.approx(1.0, abs=0.05)
-    assert conn._retry_delay(25, now - 0.7) == pytest.approx(0.3, abs=0.05)
-    assert conn._retry_delay(25, now - 5) == 0.05
+    timing = Timing()
+    late = {"outage_age": 3600.0, "boosting": True}
+    assert retry_delay(timing, attempt_elapsed=0.0, **late) == pytest.approx(1.0)
+    assert retry_delay(timing, attempt_elapsed=0.7, **late) == pytest.approx(0.3)
+    assert retry_delay(timing, attempt_elapsed=5.0, **late) == 0.05
+
+
+# ── Outage history ──────────────────────────────────────────────────────────
+
+
+async def test_outage_is_remembered_after_the_lamp_is_back():
+    with FakeLamp("3.3") as lamp:
+        async with Client(lamp, "3.3") as client:
+            assert await client.connected()
+            assert client.conn.outage_history() == []  # a clean start is not an outage
+
+            lamp.power_off()
+            lamp.kick()
+            assert await client.until(lambda: client.conn.failed_attempts >= 3)
+            ongoing = client.conn.outage_history()
+            assert len(ongoing) == 1
+            assert ongoing[0]["reason"] == "closed by peer"
+            assert ongoing[0]["restored_at"] is None
+            assert ongoing[0]["failed_attempts"] == {"refused": client.conn.failed_attempts}
+
+            lamp.power_on()
+            assert await client.connected()
+            assert client.conn.last_error is None  # as before: cleared once connected
+            assert client.conn.failed_attempts == 0
+            (outage,) = client.conn.outage_history()
+            assert outage["reason"] == "closed by peer"
+            assert outage["failed_attempts"]["refused"] >= 3
+            assert outage["offline_seconds"] > 0
+            assert outage["connection_lasted_seconds"] >= 0
+            lost = datetime.fromisoformat(outage["lost_at"])
+            restored = datetime.fromisoformat(outage["restored_at"])
+            assert lost.tzinfo is not None and lost <= restored
+            assert abs((restored - datetime.now(UTC)).total_seconds()) < 5
+            json.dumps(client.conn.outage_history())
+
+
+async def test_lamp_that_was_off_at_start_is_listed_with_its_failed_attempts(caplog):
+    caplog.set_level("INFO")
+    with FakeLamp("3.3") as lamp:
+        lamp.power_off()
+        async with Client(lamp, "3.3") as client:
+            assert await client.until(lambda: client.conn.failed_attempts >= 2)
+            (ongoing,) = client.conn.outage_history()
+            assert ongoing["reason"] == "not connected yet"
+            assert ongoing["lost_at"] is None
+            client.conn.boost(5, power_on=True)
+            lamp.power_on()
+            assert await client.connected()
+            (outage,) = client.conn.outage_history()
+            assert outage["failed_attempts"]["refused"] >= 2
+            assert outage["seconds_after_power_on"] >= 0
+            connected = [r.getMessage() for r in caplog.records if "Connected to" in r.getMessage()]
+            assert "failed attempt" in connected[0]
+            assert "refused x" in connected[0]
+
+
+async def test_only_the_last_outages_are_kept():
+    with FakeLamp("3.3") as lamp:
+        async with Client(lamp, "3.3") as client:
+            assert await client.connected()
+            for count in range(2, 15):
+                lamp.kick()
+                assert await client.until(lambda c=count: client.conn.connect_count >= c)
+            history = client.conn.outage_history()
+            assert len(history) == 10
+            assert all(outage["restored_at"] for outage in history)
+            assert [o["lost_at"] for o in history] == sorted(o["lost_at"] for o in history)
+
+
+def test_outage_describes_its_failed_attempts_in_words():
+    outage = Outage("heartbeat timeout")
+    assert outage.attempts_text() == "no failed attempts"
+    outage.count_failure("timeout")
+    assert outage.attempts_text() == "1 failed attempt: timeout x1"
+    outage.count_failure("timeout")
+    outage.count_failure("refused")
+    assert outage.attempts_text() == "3 failed attempts: timeout x2, refused x1"
+    assert outage.as_dict(offline_now=12.34)["offline_seconds"] == 12.3
 
 
 # ── Codec against the reference frames ──────────────────────────────────────
