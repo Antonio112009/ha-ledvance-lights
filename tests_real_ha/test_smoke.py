@@ -46,7 +46,7 @@ FAST = Timing(
     command_wait=0.8,
     retry_first=0.05,
     retry_fast=0.1,
-    fast_attempts=2,
+    fast_window=0.3,
     retry_growth=2.0,
     retry_max=0.4,
     stable_after=30.0,
@@ -148,6 +148,12 @@ async def test_full_lifecycle(hass: HomeAssistant):
         json.dumps(diagnostics)
         assert diagnostics["config_entry"]["local_key"] == "**REDACTED**"
         assert diagnostics["health"]["connected"] is True
+        # The relay switching earlier in this test is remembered as outages.
+        outages = diagnostics["health"]["outages"]
+        assert outages and all(outage["restored_at"] for outage in outages)
+        assert {"power relay switched off", "power relay switched on"} & {
+            outage["reason"] for outage in outages
+        }
 
         # Options flow: clear the power switch -> entry reloads and reconnects.
         result = await hass.config_entries.options.async_init(entry.entry_id)

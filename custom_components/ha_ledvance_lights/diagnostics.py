@@ -145,6 +145,10 @@ async def async_get_config_entry_diagnostics(
         health["last_error"] = connection.last_error
         if connection.last_error_detail:
             health["last_error_detail"] = connection.last_error_detail
+    if not connection.connected:
+        health["failed_attempts"] = connection.failed_attempts
+    # When and why the lamp was last unavailable, also after it has come back.
+    health["outages"] = connection.outage_history()
     if coordinator.last_update_success_time:
         health["last_successful_update"] = coordinator.last_update_success_time.isoformat()
 

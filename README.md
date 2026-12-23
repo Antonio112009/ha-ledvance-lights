@@ -9,7 +9,8 @@ Home Assistant custom integration for controlling **Ledvance Smart+ WiFi** light
 
 - Local control over your network (no cloud dependency)
 - Local push: one persistent connection per lamp, state arrives the moment the lamp reports it
-- Fast recovery: a dropped lamp is retried every few seconds, never slower than every 30 seconds
+- Fast recovery: a dropped lamp is retried every 3 seconds for the first 3 minutes, and never
+  slower than every 30 seconds after that
 - Optional power switch: when the relay feeding a lamp turns on, the lamp is picked up within seconds
 - Auto-discovery of devices on the local network
 - Supports brightness, colour temperature, HSV colour, and scene effects
@@ -52,8 +53,9 @@ Open the lamp's entry under **Settings** → **Devices & Services** → **Ledvan
   up when it answers.
 - The lamp is available in Home Assistant exactly while its connection is up. A heartbeat every
   10 seconds detects a lamp that lost power without closing the connection.
-- After a drop the lamp is retried after 1 second, then every 3 seconds, backing off to at most
-  30 seconds. There is no slower fallback.
+- After a drop the lamp is retried after 1 second, then every 3 seconds for the first 3 minutes
+  of the outage, so a lamp that was only power-cycled is picked up within seconds of rejoining
+  Wi-Fi. After that the pause grows to at most 30 seconds. There is no slower fallback.
 - Reconnecting only *reads* the lamp's state. A command sent while a lamp is offline waits up to
   5 seconds for it and is then dropped; it is never replayed when the lamp comes back.
 - The protocol version (3.3, 3.4 or 3.5) is detected automatically and remembered.
@@ -63,7 +65,7 @@ Open the lamp's entry under **Settings** → **Devices & Services** → **Ledvan
 The log says why a lamp is not connected, for example:
 
 ```text
-Connected to Front Left (192.168.1.50): protocol v3.3, 41 ms to connect and read status, was offline 12.3 s, 8.9 s after power-on
+Connected to Front Left (192.168.1.50): protocol v3.3, 41 ms to connect and read status, was offline 12.3 s (3 failed attempts: timeout x3), 8.9 s after power-on
 Lost connection to Front Left (192.168.1.50) after 3600.2 s: heartbeat timeout - no data from the lamp for 25 s
 Cannot connect to Front Left (192.168.1.50): refused - host is up but nothing accepts on port 6668; retrying
 ```
@@ -77,6 +79,14 @@ Cannot connect to Front Left (192.168.1.50): refused - host is up but nothing ac
 | `heartbeat timeout` | The connection went silent, typically because the lamp lost power |
 | `handshake failed (v3.x)` / `no reply` | TCP works but the lamp does not answer: wrong protocol version or wrong local key |
 | `bad key` | The lamp answered with a different local key (it changes when a lamp is re-paired) |
+
+These lines are logged at INFO, which Home Assistant does not show by default. The same answer
+is kept in the entry's diagnostics (**Download diagnostics**), under `health` → `outages`: for
+each of the last 10 outages, when and why the connection was lost, when it came back, how long
+the lamp was offline and how the connect attempts in between failed, for example
+`"failed_attempts": {"timeout": 37}`. This survives the reconnect, so "why was it unavailable
+last night?" can still be answered the next day. The history is kept in memory: it starts over
+when Home Assistant restarts or the entry is reloaded (saving the lamp's options reloads it).
 
 For raw packets, enable debug logging:
 

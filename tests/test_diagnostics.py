@@ -186,11 +186,13 @@ class TestAsyncGetConfigEntryDiagnostics:
         import json
         from datetime import UTC, datetime
 
-        from custom_components.ha_ledvance_lights.tuya import TuyaConnection
+        from custom_components.ha_ledvance_lights.tuya import TuyaConnection, TuyaConnectionError
 
         connection = TuyaConnection("192.168.1.100", "test_id", "secret0123456789", "3.3")
-        connection.last_error = "timeout"
-        connection.last_error_detail = "no answer to TCP connect within 3 s"
+        for _ in range(3):
+            connection._note_connect_failure(
+                TuyaConnectionError("timeout", "no answer to TCP connect within 3 s")
+            )
 
         mock_coordinator = MagicMock()
         mock_coordinator.data = {"20": True}
@@ -223,6 +225,60 @@ class TestAsyncGetConfigEntryDiagnostics:
         assert health["reconnect_boost_active"] is False
         assert health["power_entity"] == "switch.studio_lights"
         assert health["last_successful_update"] == "2025-01-01T12:00:00+00:00"
+        # The outage in progress: why, for how long, and how the attempts failed.
+        assert health["failed_attempts"] == 3
+        (outage,) = health["outages"]
+        assert outage["reason"] == "not connected yet"
+        assert outage["restored_at"] is None
+        assert outage["failed_attempts"] == {"timeout": 3}
+        assert outage["offline_seconds"] >= 0
+        assert "secret0123456789" not in json.dumps(result)
+
+    @pytest.mark.asyncio
+    async def test_health_keeps_the_last_outage_after_the_lamp_is_back(self):
+        """Once reconnected, last_error is gone but the outage is still explained."""
+        import json
+
+        from custom_components.ha_ledvance_lights.tuya import TuyaConnection, TuyaConnectionError
+
+        connection = TuyaConnection("192.168.1.100", "test_id", "secret0123456789", "3.3")
+        connection._mark_connected("3.3", 0.1)
+        connection._note_lost(TuyaConnectionError("heartbeat timeout", "no data for 25 s"))
+        for reason in ("timeout", "timeout", "refused"):
+            connection._note_connect_failure(TuyaConnectionError(reason))
+        connection._mark_connected("3.3", 0.1)
+
+        mock_coordinator = MagicMock()
+        mock_coordinator.data = {"20": True}
+        mock_coordinator.connection = connection
+        mock_coordinator.power_entity_id = None
+        mock_coordinator.last_update_success = True
+        mock_coordinator.last_update_success_time = None
+
+        mock_entry = MagicMock()
+        mock_entry.data = {
+            "device_id": "test_id",
+            "ip_address": "192.168.1.100",
+            "local_key": "secret0123456789",
+            "protocol_version": "3.3",
+        }
+        mock_entry.runtime_data = mock_coordinator
+
+        from custom_components.ha_ledvance_lights.diagnostics import (
+            async_get_config_entry_diagnostics,
+        )
+
+        result = await async_get_config_entry_diagnostics(MagicMock(), mock_entry)
+
+        health = result["health"]
+        assert health["connected"] is True
+        assert "last_error" not in health
+        assert "failed_attempts" not in health
+        (outage,) = health["outages"]
+        assert outage["reason"] == "heartbeat timeout"
+        assert outage["detail"] == "no data for 25 s"
+        assert outage["failed_attempts"] == {"timeout": 2, "refused": 1}
+        assert outage["lost_at"] <= outage["restored_at"]
         assert "secret0123456789" not in json.dumps(result)
 
     @pytest.mark.asyncio

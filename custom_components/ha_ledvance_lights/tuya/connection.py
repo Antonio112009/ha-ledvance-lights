@@ -3,8 +3,10 @@
 The lamp is held on a single long-lived TCP connection.  State arrives as push
 messages on that socket, a heartbeat every few seconds proves the link is
 alive, and commands go out on the same socket.  When the link drops the old
-socket is always closed first, then reconnect attempts start: quick ones at
-first, backing off to at most ``Timing.retry_max`` seconds.
+socket is always closed first, then reconnect attempts start: one every few
+seconds for the first minutes of an outage, then backing off to at most
+``Timing.retry_max`` seconds.  The last outages are remembered, so "why was it
+unavailable at 23:30?" can still be answered after the lamp is back.
 
 Nothing here blocks the event loop and nothing here ever re-sends lamp state:
 after a reconnect the lamp is only *asked* for its status.
@@ -18,7 +20,9 @@ import errno
 import logging
 import socket
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from .message import HEART_BEAT, STATUS
@@ -37,6 +41,8 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 TUYA_PORT = 6668
+MIN_RETRY_PAUSE = 0.05  # never spin: even a back-to-back retry yields to the loop
+OUTAGES_KEPT = 10
 
 
 @dataclass(frozen=True)
@@ -51,11 +57,14 @@ class Timing:
     ack_timeout: float = 3.0  # wait for a command acknowledgement
     command_wait: float = 5.0  # how long a command may wait for an offline lamp
     retry_first: float = 1.0  # after losing an established connection
-    retry_fast: float = 3.0  # the first few failed attempts
-    fast_attempts: int = 5
-    retry_growth: float = 1.6
+    retry_fast: float = 3.0  # attempt cadence during the first minutes of an outage
+    # How long an outage is retried at the fast cadence.  A lamp that was only
+    # power-cycled is back on Wi-Fi within seconds to a couple of minutes, and
+    # it must be picked up within seconds of that, not at the slow cadence.
+    fast_window: float = 180.0
+    retry_growth: float = 1.6  # how quickly the cadence slows down after that
     retry_max: float = 30.0
-    stable_after: float = 30.0  # a connection this old resets the backoff
+    stable_after: float = 30.0  # losing a connection this old starts a new outage
     boost_interval: float = 1.0  # attempt cadence while boosting
     # Longer than one TCP SYN retransmit (1 s): on real lamps the first SYN is
     # sometimes lost, and such a connect completes after about 1.1-1.2 s.
@@ -83,6 +92,95 @@ class TuyaConnectionError(Exception):
 
 class TuyaCommandError(Exception):
     """A command was not delivered to the lamp."""
+
+
+def retry_delay(
+    timing: Timing,
+    *,
+    outage_age: float,
+    attempt_elapsed: float,
+    just_lost: bool = False,
+    boosting: bool = False,
+) -> float:
+    """Return how long to pause before the next connect attempt.
+
+    ``outage_age`` is the time since the lamp was last properly connected,
+    ``attempt_elapsed`` the time since the attempt that just ended was started.
+    Cadences are measured between attempt *starts*, so a connect that spent
+    3 s timing out is not followed by another 3 s of waiting.
+
+    * boosting: one attempt per ``boost_interval``;
+    * a healthy connection was just lost: ``retry_first``;
+    * first ``fast_window`` seconds of the outage: one attempt per ``retry_fast``;
+    * after that the cadence grows by ``retry_growth`` per attempt up to
+      ``retry_max`` and stays there - there is no slower fallback.
+    """
+    if boosting:
+        cadence = timing.boost_interval
+    elif just_lost:
+        return timing.retry_first
+    elif outage_age < timing.fast_window:
+        cadence = timing.retry_fast
+    else:
+        # Closed form of "multiply by retry_growth after every attempt": the
+        # sum of that geometric series is the time spent past the fast window.
+        past_window = outage_age - timing.fast_window
+        grown = timing.retry_fast * timing.retry_growth + past_window * (timing.retry_growth - 1)
+        cadence = min(timing.retry_max, grown)
+    return max(MIN_RETRY_PAUSE, cadence - attempt_elapsed)
+
+
+def _iso(timestamp: float | None) -> str | None:
+    if timestamp is None:
+        return None
+    return datetime.fromtimestamp(timestamp, UTC).isoformat(timespec="seconds")
+
+
+@dataclass
+class Outage:
+    """One stretch of time without a connection, kept for the diagnostics."""
+
+    reason: str
+    detail: str = ""
+    lost_at: float | None = None  # wall clock; None: never connected since start
+    connection_lasted: float | None = None
+    restored_at: float | None = None
+    offline_seconds: float | None = None
+    seconds_after_power_on: float | None = None
+    failed_attempts: dict[str, int] = field(default_factory=dict)
+
+    def count_failure(self, reason: str) -> None:
+        self.failed_attempts[reason] = self.failed_attempts.get(reason, 0) + 1
+
+    @property
+    def attempts(self) -> int:
+        return sum(self.failed_attempts.values())
+
+    def attempts_text(self) -> str:
+        """Return e.g. ``11 failed attempts: timeout x9, refused x2``."""
+        if not self.failed_attempts:
+            return "no failed attempts"
+        parts = ", ".join(f"{reason} x{count}" for reason, count in self.failed_attempts.items())
+        return f"{self.attempts} failed attempt{'s' if self.attempts != 1 else ''}: {parts}"
+
+    def as_dict(self, offline_now: float | None = None) -> dict[str, Any]:
+        """Return a JSON-friendly description; ``offline_now`` for an ongoing outage."""
+        offline = self.offline_seconds if self.restored_at is not None else offline_now
+        info: dict[str, Any] = {
+            "lost_at": _iso(self.lost_at),
+            "reason": self.reason,
+        }
+        if self.detail:
+            info["detail"] = self.detail
+        if self.connection_lasted is not None:
+            info["connection_lasted_seconds"] = round(self.connection_lasted, 1)
+        info["restored_at"] = _iso(self.restored_at)
+        if offline is not None:
+            info["offline_seconds"] = round(offline, 1)
+        info["failed_attempts"] = dict(self.failed_attempts)
+        if self.seconds_after_power_on is not None:
+            info["seconds_after_power_on"] = round(self.seconds_after_power_on, 1)
+        return info
 
 
 class TuyaConnection:
@@ -145,6 +243,9 @@ class TuyaConnection:
         self._beats_sent = 0
         self._boost_until = 0.0
         self._power_on_at: float | None = None
+        # The outage in progress (None while connected) and the finished ones.
+        self._outage: Outage | None = Outage("not connected yet")
+        self._outages: deque[Outage] = deque(maxlen=OUTAGES_KEPT)
 
     # ── Public state ────────────────────────────────────────────────────────
 
@@ -174,6 +275,24 @@ class TuyaConnection:
             return "status query"
         return "heartbeat" if self._heartbeat_answered else "unknown"
 
+    @property
+    def failed_attempts(self) -> int:
+        """Return the number of failed connect attempts in the outage in progress."""
+        return self._outage.attempts if self._outage is not None else 0
+
+    def outage_history(self) -> list[dict[str, Any]]:
+        """Return the last outages, oldest first, as JSON-friendly dicts.
+
+        Each says when and why the connection was lost, when it came back, how
+        long the lamp was offline and how the connect attempts in between
+        failed.  An outage still in progress is last, with ``restored_at`` None.
+        A clean first connect after start is not an outage and is not listed.
+        """
+        history = [outage.as_dict() for outage in self._outages]
+        if self._outage is not None and not self.connected:
+            history.append(self._outage.as_dict(offline_now=self.seconds_in_state))
+        return history
+
     def boost(self, duration: float, *, power_on: bool = False) -> None:
         """Retry every ``Timing.boost_interval`` seconds for ``duration`` seconds.
 
@@ -199,45 +318,71 @@ class TuyaConnection:
     # ── Run loop ────────────────────────────────────────────────────────────
 
     async def run(self) -> None:
-        """Connect and stay connected until cancelled."""
+        """Connect and stay connected until cancelled.
+
+        Only cancellation ends this.  Nothing watches the task from outside, so
+        a loop that died of a bug would leave the lamp unavailable, silently,
+        until Home Assistant restarts.  1.5.1 did exactly that: after some 14
+        hours without power its backoff overflowed a float.
+        """
         self._stopped = False
-        failures = 0
-        boosted = False
         try:
             while True:
-                started = time.monotonic()
                 try:
-                    await self._open()
-                except TuyaConnectionError as err:
-                    failures += 1
-                    self._note_connect_failure(err)
+                    await self._connect_loop()
                 except Exception:
-                    # A bug here must not leave the lamp unavailable for good.
-                    failures += 1
-                    _LOGGER.exception("Unexpected error connecting to %s; retrying", self.name)
+                    delay = self._timing.retry_max
+                    _LOGGER.exception(
+                        "Connection loop of %s failed; restarting it in %g s", self.name, delay
+                    )
                     self._set_disconnected("internal error")
-                else:
-                    try:
-                        err = await self._serve()
-                    except Exception:
-                        _LOGGER.exception("Unexpected error talking to %s; reconnecting", self.name)
-                        err = TuyaConnectionError("internal error")
-                    stable = self.seconds_in_state >= self._timing.stable_after
-                    failures = 0 if stable else failures + 1
-                    self._note_lost(err)
-                finally:
                     await self._close_transport()
-                if self.boosting:
-                    boosted = True
-                elif boosted:
-                    # A boost window just ended without success.  Its rapid attempts
-                    # must not count against the backoff: start over with quick ones.
-                    boosted = False
-                    failures = min(failures, 1)
-                await self._pause(failures, started)
+                    await self._wait(delay)
         finally:
             self._stopped = True
             self._set_disconnected()
+
+    async def _connect_loop(self) -> None:
+        """Connect, serve the connection until it is lost, pause, repeat."""
+        if self._outage is None:
+            self._outage = Outage("not connected yet")
+        # The retry cadence slows down with the age of the outage.  An outage
+        # starts here and whenever a connection that had lasted is lost; a lamp
+        # that accepts and drops at once does not restart it, so it still backs off.
+        outage_started = time.monotonic()
+        boosted = False
+        while True:
+            started = time.monotonic()
+            just_lost = False
+            try:
+                await self._open()
+            except TuyaConnectionError as err:
+                self._note_connect_failure(err)
+            except Exception:
+                # A bug here must not leave the lamp unavailable for good.
+                _LOGGER.exception("Unexpected error connecting to %s; retrying", self.name)
+                self._set_disconnected("internal error")
+                self._count_failed_attempt("internal error")
+            else:
+                try:
+                    err = await self._serve()
+                except Exception:
+                    _LOGGER.exception("Unexpected error talking to %s; reconnecting", self.name)
+                    err = TuyaConnectionError("internal error")
+                if self.seconds_in_state >= self._timing.stable_after:
+                    just_lost = True
+                    outage_started = time.monotonic()
+                self._note_lost(err)
+            finally:
+                await self._close_transport()
+            if self.boosting:
+                boosted = True
+            elif boosted:
+                # A boost window just ended without success: the lamp may
+                # still be on its way, so give it a full fast window again.
+                boosted = False
+                outage_started = time.monotonic()
+            await self._pause(started, outage_started, just_lost=just_lost)
 
     async def _open(self) -> None:
         """Open the socket, negotiate the session and fetch the full status."""
@@ -400,26 +545,22 @@ class TuyaConnection:
         ):
             pending.set_result(frame)
 
-    def _retry_delay(self, failures: int, attempt_started: float) -> float:
-        """Return how long to wait before the next attempt.
-
-        ``failures`` counts consecutive failed attempts; 0 means an established,
-        stable connection was just lost.
-        """
-        timing = self._timing
-        if self.boosting:
-            # Keep attempt *starts* one boost interval apart.
-            return max(0.05, timing.boost_interval - (time.monotonic() - attempt_started))
-        if failures == 0:
-            return timing.retry_first
-        if failures <= timing.fast_attempts:
-            return timing.retry_fast
-        grown = timing.retry_fast * timing.retry_growth ** (failures - timing.fast_attempts)
-        return min(timing.retry_max, grown)
-
-    async def _pause(self, failures: int, attempt_started: float) -> None:
+    async def _pause(
+        self, attempt_started: float, outage_started: float, *, just_lost: bool
+    ) -> None:
         """Wait before the next attempt; ``boost`` and ``drop`` cut the wait short."""
-        delay = self._retry_delay(failures, attempt_started)
+        now = time.monotonic()
+        delay = retry_delay(
+            self._timing,
+            outage_age=now - outage_started,
+            attempt_elapsed=now - attempt_started,
+            just_lost=just_lost,
+            boosting=self.boosting,
+        )
+        await self._wait(delay)
+
+    async def _wait(self, delay: float) -> None:
+        """Sleep for ``delay`` seconds, or until ``boost`` or ``drop`` wakes the loop."""
         self._wake.clear()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._wake.wait(), delay)
@@ -547,10 +688,21 @@ class TuyaConnection:
         self._state_since = time.monotonic()
         self._connected_event.set()
 
+        outage, self._outage = self._outage, None
         extra = ""
+        if outage is not None and outage.attempts:
+            extra = f" ({outage.attempts_text()})"
+        after_power_on = None
         if self._power_on_at is not None:
-            extra = f", {time.monotonic() - self._power_on_at:.1f} s after power-on"
+            after_power_on = time.monotonic() - self._power_on_at
+            extra += f", {after_power_on:.1f} s after power-on"
             self._power_on_at = None
+        if outage is not None and (outage.lost_at is not None or outage.attempts):
+            # A clean first connect after start is not worth remembering.
+            outage.restored_at = time.time()
+            outage.offline_seconds = offline
+            outage.seconds_after_power_on = after_power_on
+            self._outages.append(outage)
         _LOGGER.info(
             "Connected to %s: protocol v%s, %.0f ms to connect and read status, "
             "was offline %.1f s%s",
@@ -593,6 +745,7 @@ class TuyaConnection:
         """An established connection ended."""
         lasted = self.seconds_in_state
         self._logged_reason = err.reason
+        self._outage = Outage(err.reason, err.detail, lost_at=time.time(), connection_lasted=lasted)
         self._set_disconnected(err.reason, err.detail)
         _LOGGER.info(
             "Lost connection to %s after %.1f s: %s%s",
@@ -612,6 +765,7 @@ class TuyaConnection:
         else goes to DEBUG.
         """
         self._set_disconnected(err.reason, err.detail)
+        self._count_failed_attempt(err.reason)
         if err.protocol:
             self._rotate_version()
         if err.protocol and err.reason not in self._warned_reasons:
@@ -629,6 +783,11 @@ class TuyaConnection:
             err.reason,
             f" - {err.detail}" if err.detail else "",
         )
+
+    def _count_failed_attempt(self, reason: str) -> None:
+        if self._outage is None:
+            self._outage = Outage("not connected yet")
+        self._outage.count_failure(reason)
 
     def _rotate_version(self) -> None:
         """Move to the next protocol version after repeated protocol-level failures.
